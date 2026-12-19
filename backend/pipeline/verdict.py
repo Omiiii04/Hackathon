@@ -56,11 +56,14 @@ def compute_verdict(
     tier1 = agg.tier1_count
     avg_cred = agg.avg_credibility
 
-    # Pre-initialise reason so the variable is always defined.
-    # FIX: the original code used `"reason" in dir()` which checks object
-    # attributes — it NEVER found a local variable, so it always returned
-    # "unknown".  Initialising here removes that footgun entirely.
-    reason = "unknown"
+    if agg.early_exit:
+        true_threshold = settings.early_exit_ratio_high
+        false_threshold = settings.early_exit_ratio_low
+    else:
+        base_true = min(0.82, 0.62 + (n / 50))
+        cred_adjust = (avg_cred - 0.5) * 0.15
+        true_threshold = min(0.90, base_true + cred_adjust)
+        false_threshold = max(0.10, 1.0 - true_threshold)
 
     # ── Guard: insufficient evidence ──────────────────────────────────────────
     if n < 2 or avg_cred < 0.35:
@@ -71,6 +74,14 @@ def compute_verdict(
     elif agg.support_weight + agg.contradiction_weight == 0:
         verdict = "UNVERIFIED"
         reason = "all_neutral_evidence"
+
+    elif agg.opinionated_domains < 2:
+        verdict = "UNVERIFIED"
+        reason = "insufficient_independent_sources"
+
+    elif agg.event_date and agg.temporal_penalty > 0.25:
+        verdict = "MISLEADING" if agg.support_weight and agg.contradiction_weight else "UNVERIFIED"
+        reason = "temporal_mismatch"
 
     # ── Early exit (pre-computed by aggregator) ───────────────────────────────
     elif agg.early_exit:
@@ -84,11 +95,6 @@ def compute_verdict(
 
     # ── Dynamic thresholds ────────────────────────────────────────────────────
     else:
-        base_true = min(0.82, 0.62 + (n / 50))
-        cred_adjust = (avg_cred - 0.5) * 0.15
-        true_threshold = min(0.90, base_true + cred_adjust)
-        false_threshold = max(0.10, 1.0 - true_threshold)
-
         if ratio >= true_threshold:
             verdict = "TRUE"
             reason = f"ratio={ratio:.3f}>={true_threshold:.3f}"
@@ -102,7 +108,8 @@ def compute_verdict(
             verdict = "MISLEADING"
             reason = f"borderline ratio={ratio:.3f}"
 
-    confidence = compute_confidence(agg)
+    raw_confidence = compute_confidence(agg)
+    confidence = raw_confidence
 
     # Discount for uncertain verdicts
     if verdict in ("CONFLICTING", "UNVERIFIED"):
@@ -123,6 +130,9 @@ def compute_verdict(
         {
             "title": getattr(e, "title", "")[:100],
             "url": getattr(e, "url", ""),
+            "domain": e.domain,
+            "snippet": e.snippet[:300],
+            "published_at": e.published_at,
             "source": getattr(e, "source", ""),
             "credibility_score": round(getattr(e, "credibility", 0.4), 3),
             "credibility": _cred_label(getattr(e, "credibility", 0.4)),
@@ -148,15 +158,18 @@ def compute_verdict(
         "agreement": agreement,
         "early_exit": agg.early_exit,
         "early_exit_reason": agg.early_exit_reason,
+        "confidence_raw": raw_confidence,
         "confidence_final": confidence,
         # FIX: these were referenced in tests but never populated
         "independent_domains": agg.independent_domains,
+        "opinionated_domains": agg.opinionated_domains,
+        "event_date": agg.event_date,
         "temporal_penalty": agg.temporal_penalty,
         "adversarial_risk": agg.adversarial_risk,
         "quality_score": agg.quality_score,
         # Legacy frontend keys
-        "threshold_TRUE": 0.75,
-        "threshold_FALSE": 0.25,
+        "threshold_TRUE": round(true_threshold, 4),
+        "threshold_FALSE": round(false_threshold, 4),
         "temporal_mismatch": agg.temporal_penalty > 0.25,
         "echo_chamber_penalty": agg.independent_domains < 2 and n >= 3,
     }

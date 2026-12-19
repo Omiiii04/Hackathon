@@ -1326,7 +1326,7 @@
   /* ── VERIFICATION TOAST ── */
   #verifyToast {
     position: fixed;
-    top: 72px;
+    bottom: 20px;
     right: 24px;
     z-index: 9999;
     min-width: 260px;
@@ -1368,7 +1368,13 @@
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: var(--gray-200); border-radius: 4px; }
 
+  .main-content { min-width: 0; overflow-wrap: anywhere; }
+  #dashHistoryTable, #historyViewContent { overflow-x: auto; }
+  .source-name a { color: var(--accent); }
   @media (max-width: 1100px) {
+    body > header { height: auto; flex-wrap: wrap; gap: 8px; padding: 10px 16px; }
+    header nav { overflow-x: auto; width: 100%; flex-wrap: nowrap; justify-content: flex-start; padding: 4px 0; }
+    nav > * { flex-shrink: 0; }
     .app-layout { grid-template-columns: 220px 1fr; }
     .right-panel { display: none; }
   }
@@ -1377,6 +1383,13 @@
     .app-layout { grid-template-columns: 1fr; }
     .sidebar { display: none; }
     .main-content { padding: 1rem; }
+    .main-content .tabs { overflow-x: auto; }
+    .main-content .tab-btn { white-space: nowrap; padding: 10px 8px; }
+    .main-content .verdict-card { padding: 16px; }
+    .main-content .verdict-label { font-size: clamp(18px, 5.6vw, 32px); }
+    .main-content .progress-steps { flex-wrap: wrap; gap: 6px; }
+    .main-content .search-input-wrap { min-width: 0; }
+    #verifyToast { right: 12px; min-width: 0; max-width: calc(100vw - 24px); }
   }
 </style>
 </head>
@@ -1447,12 +1460,12 @@
     <div id="verifyView">
       <div class="search-area">
         <div class="search-heading">Verify a Claim</div>
-        <div class="search-sub">Enter any news claim, rumor, or statement to fact-check using OSINT sources.</div>
+        <div class="search-sub">Enter a claim or paste an article URL to check its headline.</div>
 
         <div class="search-box">
           <div class="search-input-wrap">
             <span class="search-icon">🔍</span>
-            <textarea class="search-input" id="claimInput"
+            <textarea class="search-input" id="claimInput" maxlength="20000"
               placeholder="e.g. Scientists have found a link between 5G towers and COVID-19 symptoms..."
               rows="1"
               onInput="autoResize(this)"></textarea>
@@ -1806,24 +1819,13 @@
         <button class="fb-btn" onclick="submitFeedback('correct')">👍 Correct</button>
         <button class="fb-btn incorrect" onclick="submitFeedback('incorrect')">👎 Incorrect</button>
       </div>
+      <p id="feedbackStatus" role="status"></p>
     </div>
 
     <!-- Default right panel content -->
     <div id="rightDefault">
-      <div class="section-title" style="margin-bottom:12px;">Platform Info</div>
-      <div class="trace-grid" style="margin-bottom:1rem;">
-        <div class="trace-item"><div class="trace-key">Version</div><div class="trace-value">v5.2.0</div></div>
-        <div class="trace-item"><div class="trace-key">LLM</div><div class="trace-value">LM Studio</div></div>
-        <div class="trace-item"><div class="trace-key">Model</div><div class="trace-value">Gemini3 12b </div></div>
-        <div class="trace-item"><div class="trace-key">GPU</div><div class="trace-value">RTX 4050</div></div>
-      </div>
-      <div class="section-title" style="margin-bottom:10px;">Cache Status</div>
-      <div class="trace-grid">
-        <div class="trace-item"><div class="trace-key">Claims (24h)</div><div class="trace-value">✅ Active</div></div>
-        <div class="trace-item"><div class="trace-key">Embeddings (12h)</div><div class="trace-value">✅ Active</div></div>
-        <div class="trace-item"><div class="trace-key">LLM Cache (6h)</div><div class="trace-value">✅ Active</div></div>
-        <div class="trace-item"><div class="trace-key">Cred (7d)</div><div class="trace-value">✅ Active</div></div>
-      </div>
+      <div class="section-title" style="margin-bottom:12px;">Service Status</div>
+      <div id="root" class="trace-grid">Checking services…</div>
     </div>
 
   </aside>
@@ -1837,7 +1839,28 @@
 // FIX: Backend URL — update this if your backend runs on a different port.
 // When opening index.html directly as file:// the browser still reaches
 // localhost:8000 because we do NOT use relative URLs.
-const BACKEND_URL = 'http://localhost:8000';
+const BACKEND_URL = location.port === '8000' ? location.origin : 'http://localhost:8000';
+
+function escapeHtml(value) {
+  const node = document.createElement('span');
+  node.textContent = String(value ?? '');
+  return node.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function sourceName(source) {
+  const label = escapeHtml(source.name || source.domain);
+  try {
+    const url = new URL(source.url);
+    if (url.protocol === 'https:' || url.protocol === 'http:') {
+      return `<a href="${escapeHtml(url.href)}" target="_blank" rel="noopener noreferrer">${label} ↗</a>`;
+    }
+  } catch { /* A citation can lack a link. */ }
+  return label;
+}
+
+function breakerMap(breakers) {
+  return Array.isArray(breakers) ? Object.fromEntries(breakers.map(b => [b.name, b.state])) : breakers || {};
+}
 
 /* ─────────────────────────────────────────── */
 /*  STATE                                      */
@@ -1910,6 +1933,7 @@ function cycleProfile() {
   const idx = profiles.indexOf(currentProfile);
   currentProfile = profiles[(idx + 1) % profiles.length];
   document.getElementById('profileLabel').textContent = profileLabels[currentProfile];
+  if (currentReport) renderReport(currentReport, currentReport.claim_text);
 }
 
 /* ─────────────────────────────────────────── */
@@ -1949,7 +1973,7 @@ function switchTab(tab) {
 function _startProgressAnimation() {
   const stages = [
     { stage: 'parsing',    progress: 12,  msg: 'Extracting entities & claim type…', dot: 'parsing'    },
-    { stage: 'searching',  progress: 32,  msg: 'Querying 10 OSINT sources…',        dot: 'searching'  },
+    { stage: 'searching',  progress: 32,  msg: 'Querying OSINT sources…',        dot: 'searching'  },
     { stage: 'scoring',    progress: 58,  msg: 'Running BART-MNLI stance scoring…', dot: 'scoring'    },
     { stage: 'explaining', progress: 80,  msg: 'Generating explanation via LLM…',   dot: 'explaining' },
   ];
@@ -1999,10 +2023,12 @@ function _startProgressAnimation() {
 
 async function startVerification() {
   const claimText = document.getElementById('claimInput').value.trim();
-  if (!claimText) return;
+  if (!claimText || document.getElementById('verifyBtn').disabled) return;
+  currentReport = null;
 
   // Reset UI
   document.getElementById('verifyBtn').disabled = true;
+  document.getElementById('claimInput').disabled = true;
   document.getElementById('killerScreen').classList.remove('visible');
   document.getElementById('emptyState').style.display = 'none';
   document.getElementById('progressSection').classList.add('visible');
@@ -2022,7 +2048,7 @@ async function startVerification() {
       body: JSON.stringify({
         claim: claimText,
         claim_type: selectedType === 'auto' ? 'general' : selectedType,
-        input_type: 'text',
+        input_type: /^https?:\/\/\S+$/i.test(claimText) ? 'url' : 'text',
       }),
     });
 
@@ -2030,7 +2056,7 @@ async function startVerification() {
       let detail = `HTTP ${response.status}`;
       try {
         const errJson = await response.json();
-        detail = errJson.detail || detail;
+        detail = Array.isArray(errJson.detail) ? errJson.detail[0]?.msg : errJson.detail || detail;
       } catch (_) { /* ignore */ }
       throw new Error(detail);
     }
@@ -2047,6 +2073,7 @@ async function startVerification() {
     setTimeout(() => {
       document.getElementById('progressSection').classList.remove('visible');
       document.getElementById('verifyBtn').disabled = false;
+      document.getElementById('claimInput').disabled = false;
       renderReport(report, report.claim_text || claimText);
       // Refresh history sidebar + history view after verification
       setTimeout(loadHistory, 600);
@@ -2058,6 +2085,7 @@ async function startVerification() {
     hideVerifyToast();
     document.getElementById('progressSection').classList.remove('visible');
     document.getElementById('verifyBtn').disabled = false;
+    document.getElementById('claimInput').disabled = false;
 
     let hint = '';
     if (err.message.includes('Failed to fetch') || err.message.includes('NetworkError') || err.message.includes('ERR_CONNECTION_REFUSED')) {
@@ -2083,6 +2111,9 @@ function capitalise(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
 /*  RENDER REPORT                              */
 /* ─────────────────────────────────────────── */
 function renderReport(report, claimText) {
+  if (currentReport !== report) {
+    document.getElementById('feedbackStatus').textContent = '';
+  }
   currentReport = report;
   const v = report.verdict;
 
@@ -2098,7 +2129,7 @@ function renderReport(report, claimText) {
   document.getElementById('verdictClaim').textContent = '"' + claimText + '"';
 
   const ctIcons = { breaking_news:'⚡', scientific:'🔬', political:'🏛️', general:'📄' };
-  document.getElementById('claimTypeBadge').innerHTML =
+  document.getElementById('claimTypeBadge').textContent =
     (ctIcons[report.claim_type] || '📄') + ' ' + report.claim_type.replace('_', ' ');
 
   // Confidence ring
@@ -2114,7 +2145,7 @@ function renderReport(report, claimText) {
   document.getElementById('processingTime').textContent = report.processing_ms.toLocaleString() + 'ms';
 
   // Verdict tags
-  const tagsHtml = (report.verdict_tags || []).map(t => `<span class="vtag">${t}</span>`).join('');
+  const tagsHtml = (report.verdict_tags || []).map(t => `<span class="vtag">${escapeHtml(t)}</span>`).join('');
   document.getElementById('verdictTags').innerHTML = tagsHtml;
 
   // Mutation alert
@@ -2130,7 +2161,7 @@ function renderReport(report, claimText) {
   if (report.adversarial) {
     document.getElementById('adversarialWarning').style.display = 'block';
     document.getElementById('adversarialWarning').innerHTML =
-      `<strong>⚠️ Adversarial Signal Detected</strong>${report.adversarial_signal}`;
+      `<strong>⚠️ Adversarial Signal Detected</strong>${escapeHtml(report.adversarial_signal)}`;
   } else {
     document.getElementById('adversarialWarning').style.display = 'none';
   }
@@ -2170,7 +2201,7 @@ function renderSupportBar(report) {
   if (report.verdict === 'UNVERIFIED' && (!report.support_bar || report.trace.total_evidence_items === 0)) {
     container.innerHTML = `
       <div class="bar-empty">
-        <p>No evidence collected</p>
+        <p>No supporting or contradicting evidence</p>
         <small>Sources may cover this later — check back</small>
       </div>`;
     return;
@@ -2202,10 +2233,10 @@ function renderSources(sources) {
     <div class="source-card">
       <div class="source-favicon">${icons[s.tier] || '🌐'}</div>
       <div class="source-info">
-        <div class="source-name">${s.name}</div>
+        <div class="source-name">${sourceName(s)}</div>
         <div class="source-meta">
           <span class="tier-badge t${s.tier}">T${s.tier}</span>
-          <span class="source-date">${s.date}</span>
+          <span class="source-date">${escapeHtml(s.date)}</span>
         </div>
         <div class="credibility-bar-mini">
           <div class="credibility-fill" style="width:${Math.round(s.credibility*100)}%"></div>
@@ -2222,7 +2253,7 @@ function renderSources(sources) {
 function renderTrace(trace) {
   if (!trace) return;
   const items = [
-    { key: 'Support Ratio', val: (trace.support_ratio * 100).toFixed(1) + '%' },
+    { key: 'Support Ratio', val: trace.supporting_count || trace.contradicting_count ? (trace.support_ratio * 100).toFixed(1) + '%' : '—' },
     { key: 'Evidence Items', val: trace.total_evidence_items },
     { key: 'Tier-1 Sources', val: trace.tier1_sources_found },
     { key: 'Claim Type', val: trace.claim_type },
@@ -2241,7 +2272,7 @@ function renderTrace(trace) {
   document.getElementById('traceGrid').innerHTML = items.map(i => `
     <div class="trace-item">
       <div class="trace-key">${i.key}</div>
-      <div class="trace-value">${i.val}</div>
+      <div class="trace-value">${escapeHtml(i.val)}</div>
     </div>`).join('') + flags.map(f => `
     <div class="trace-item">
       <div class="trace-key">${f.key}</div>
@@ -2269,7 +2300,7 @@ function renderSubClaims(subclaims) {
   document.getElementById('subclaimsContent').innerHTML = subclaims.map(sc => `
     <div class="subclaim-row">
       <span class="subclaim-icon">${icons[sc.verdict]}</span>
-      <span class="subclaim-text">${sc.text}</span>
+      <span class="subclaim-text">${escapeHtml(sc.text)}</span>
       <span class="subclaim-badge v-${sc.verdict}">${sc.verdict}</span>
     </div>`).join('');
 }
@@ -2368,8 +2399,8 @@ function renderTimeline(sources) {
   document.getElementById('timelineTrack').innerHTML = sorted.map(s => `
     <div class="timeline-node">
       <div class="timeline-dot" style="background:${stanceColors[s.stance] || 'var(--gray-400)'}"></div>
-      <div class="timeline-name">${s.name}</div>
-      <div class="timeline-meta">${s.date} · ${s.stance}</div>
+      <div class="timeline-name">${escapeHtml(s.name)}</div>
+      <div class="timeline-meta">${escapeHtml(s.date)} · ${s.stance}</div>
     </div>`).join('');
 }
 
@@ -2377,8 +2408,8 @@ function renderMutationChain(chain) {
   if (!chain.length) { document.getElementById('mutationContent').innerHTML = ''; return; }
   document.getElementById('mutationContent').innerHTML = chain.map(v => `
     <div class="mutation-variant">
-      <div class="mutation-variant-text">"${v.text}"</div>
-      <div class="mutation-sim">sim: ${v.similarity} · ${v.verdict} · ${v.date}</div>
+      <div class="mutation-variant-text">"${escapeHtml(v.original_text || v.text)}"</div>
+      <div class="mutation-sim">Similarity ${v.similarity}</div>
     </div>`).join('');
 }
 
@@ -2386,12 +2417,8 @@ function renderMutationChain(chain) {
 /*  FEEDBACK                                   */
 /* ─────────────────────────────────────────── */
 function submitFeedback(rating) {
-  const panel = document.getElementById('feedbackPanel');
-  panel.innerHTML = `
-    <div class="section-title">Feedback submitted</div>
-    <p style="font-size:13px;color:var(--gray-400);margin-top:6px;">
-      ${rating === 'correct' ? '👍 Thanks! Credibility scores updated.' : '👎 Noted. We\'ll review this verdict.'}
-    </p>`;
+  document.getElementById('feedbackStatus').textContent =
+    `Marked ${rating} for this view only.`;
 }
 
 /* ─────────────────────────────────────────── */
@@ -2428,9 +2455,22 @@ function handleFileSelect(e) {
 }
 
 function loadImageFile(file) {
+  if (document.getElementById('claimInput').disabled) return;
+  if (file.size > 10 * 1024 * 1024) {
+    alert('Images must be 10 MiB or smaller.');
+    return;
+  }
   attachedImageFile = file;
+  document.getElementById('verifyBtn').disabled = true;
   const reader = new FileReader();
+  reader.onerror = () => {
+    if (file === attachedImageFile) {
+      removeImage();
+      alert('Could not read this file.');
+    }
+  };
   reader.onload = function(ev) {
+    if (file !== attachedImageFile) return;
     const dataUrl = ev.target.result;
 
     // Show preview
@@ -2448,67 +2488,41 @@ function loadImageFile(file) {
     zone.querySelector('.drop-hint').textContent = 'Click or drop to replace';
     zone.querySelector('.drop-icon').textContent = '✅';
 
-    // Simulate OCR extraction (demo): pull filename as hint + mock text
-    simulateOCR(file.name, dataUrl);
+    verifyImage(file, dataUrl);
   };
   reader.readAsDataURL(file);
 }
 
-async function simulateOCR(filename, dataUrl) {
-  const ocrWrap = document.getElementById('imagePreviewOcr');
+async function verifyImage(file, dataUrl) {
   const ocrText = document.getElementById('imageOcrText');
-
-  ocrWrap.style.display = 'block';
-  ocrText.textContent = 'Extracting text from image via backend…';
+  document.getElementById('imagePreviewOcr').style.display = 'block';
+  ocrText.textContent = 'Extracting and verifying the claim…';
+  document.getElementById('killerScreen').classList.remove('visible');
+  currentReport = null;
 
   try {
-    // Send the image as base64 to the real /verify endpoint.
-    // The backend image_engine will OCR it and return extracted claim text.
     const response = await fetch(BACKEND_URL + '/verify', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify({
-        claim: '',
-        input_type: 'image',
-        claim_type: selectedType === 'auto' ? 'general' : selectedType,
-        image_base64: dataUrl,
-      }),
-      signal: AbortSignal.timeout(30000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input_type: 'image', image_base64: dataUrl, claim_type: selectedType }),
+      signal: AbortSignal.timeout(180000),
     });
-
-    if (response.ok) {
-      const result = await response.json();
-      // Backend returns claim_text (the extracted + verified claim)
-      const extracted = result.claim_text || result.claim || '';
-      ocrText.textContent = extracted || '(No text extracted from image)';
-      const claimInput = document.getElementById('claimInput');
-      if (!claimInput.value.trim() && extracted) {
-        claimInput.value = extracted;
-        autoResize(claimInput);
-      }
-      // If the backend already verified it, show the result
-      if (result.verdict) {
-        document.getElementById('progressSection').classList.remove('visible');
-        renderReport(result, result.claim_text || extracted);
-      }
-    } else {
-      ocrText.textContent = 'Image extraction failed — enter claim text manually.';
-    }
-  } catch (e) {
-    // Backend unreachable — fall back gracefully
-    const fallback = 'Image from ' + filename.replace(/\.[^.]+$/, '') +
-      ' — describe the claim shown in the image above.';
-    ocrText.textContent = fallback;
-    const claimInput = document.getElementById('claimInput');
-    if (!claimInput.value.trim()) {
-      claimInput.value = fallback;
-      autoResize(claimInput);
-    }
+    const result = await response.json();
+    if (file !== attachedImageFile) return;
+    if (!response.ok) throw new Error(result.detail || 'Image verification failed.');
+    ocrText.textContent = result.claim_text;
+    renderReport(result, result.claim_text);
+    loadHistory();
+  } catch (error) {
+    if (file === attachedImageFile) ocrText.textContent = error.message;
+  } finally {
+    if (file === attachedImageFile) document.getElementById('verifyBtn').disabled = false;
   }
 }
 
 function removeImage() {
   attachedImageFile = null;
+  if (!document.getElementById('claimInput').disabled) document.getElementById('verifyBtn').disabled = false;
 
   document.getElementById('imagePreviewWrap').classList.remove('visible');
   document.getElementById('imagePreviewThumb').src = '';
@@ -2526,7 +2540,7 @@ function removeImage() {
 /*  KEYBOARD SHORTCUT                          */
 /* ─────────────────────────────────────────── */
 document.getElementById('claimInput').addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     startVerification();
   }
@@ -2561,7 +2575,7 @@ async function loadHistory() {
       const claim = (item.claim || '').slice(0, 60) + ((item.claim || '').length > 60 ? '…' : '');
       const ts = item.timestamp || '';
       return `<div class="history-item" style="cursor:default;">
-        <div class="history-claim">${claim}</div>
+        <div class="history-claim">${escapeHtml(claim)}</div>
         <div class="history-meta">
           <span class="verdict-pill ${pillClass}">${verdict}</span>
           <span class="history-time">${ts}</span>
@@ -2569,7 +2583,7 @@ async function loadHistory() {
       </div>`;
     }).join('');
   } catch (e) {
-    container.innerHTML = '<div style="font-size:12px;color:var(--gray-400);padding:8px 0;">Could not load history (backend offline?).</div>';
+    container.innerHTML = '<div style="font-size:12px;color:var(--gray-400);padding:8px 0;">Verification history is unavailable.</div>';
     console.warn('[OSINTVerify] /history failed:', e.message);
   }
 }
@@ -2621,7 +2635,7 @@ async function loadMetrics() {
     }
 
     // Circuit breakers
-    const breakers = m.circuit_breakers || {};
+    const breakers = breakerMap(m.circuit_breakers);
     const cbEl = document.getElementById('dashCircuitBreakers');
     if (cbEl) {
       if (!Object.keys(breakers).length) {
@@ -2676,7 +2690,7 @@ async function loadMetrics() {
             const v = (row.verdict || 'UNVERIFIED').toUpperCase();
             const color = verdictColors[v] || 'var(--slate)';
             return `<tr style="border-bottom:1px solid var(--gray-100);">
-              <td style="padding:8px 6px;color:var(--gray-800);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${(row.claim || '').slice(0, 80)}</td>
+              <td style="padding:8px 6px;color:var(--gray-800);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml((row.claim || '').slice(0, 80))}</td>
               <td style="padding:8px 6px;"><span style="font-weight:700;color:${color};">${v}</span></td>
               <td style="padding:8px 6px;color:var(--gray-400);font-size:12px;white-space:nowrap;">${row.timestamp || ''}</td>
             </tr>`;
@@ -2685,7 +2699,7 @@ async function loadMetrics() {
       }
     }
   } catch (e) {
-    console.warn('[OSINTVerify] /history (dashboard) failed:', e.message);
+    document.getElementById('dashHistoryTable').textContent = 'Verification history is unavailable.';
   }
 }
 
@@ -2743,7 +2757,7 @@ async function loadSystemMetrics() {
     set('smUptime',       m.uptime_seconds ? Math.round(m.uptime_seconds / 60) + 'm' : '—');
 
     // Circuit breakers
-    const breakers = m.circuit_breakers || {};
+    const breakers = breakerMap(m.circuit_breakers);
     const cbEl = document.getElementById('smCircuitBreakers');
     if (cbEl) {
       cbEl.innerHTML = Object.keys(breakers).length === 0
@@ -2803,114 +2817,45 @@ async function loadMutationChains() {
   if (!container) return;
   container.innerHTML = '<div style="font-size:12px;color:var(--gray-400);">Loading…</div>';
 
-  let items = [];
-  let source = 'backend';
-
   try {
-    const r = await fetch(BACKEND_URL + '/v1/history', {
-      signal: AbortSignal.timeout(6000),
-      headers: { 'Accept': 'application/json' },
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const data = await r.json();
-    items = (data.history || []).filter(i => i.is_mutation || (i.mutation_chain && i.mutation_chain.length));
-  } catch (e) {
-    // Fallback: localStorage
-    source = 'local';
-    try {
-      const local = JSON.parse(localStorage.getItem('osint_history') || '[]');
-      items = local.filter(i => i.is_mutation || (i.mutation_chain && i.mutation_chain.length));
-    } catch (_) { items = []; }
-  }
-
-  if (!items.length) {
-    container.innerHTML = `<div class="empty-state">
-      <div class="es-icon">🔗</div>
-      <div class="es-title">No mutation chains found</div>
-      <div class="es-text">Mutations are detected when a claim is similar to a previously verified one.</div>
-    </div>` + (source === 'local' ? '<div style="font-size:11px;color:var(--amber);text-align:center;margin-top:8px;">⚠ Showing local data — backend offline</div>' : '');
-    return;
-  }
-
-  container.innerHTML = (source === 'local' ? '<div style="font-size:11px;color:var(--amber);margin-bottom:12px;">⚠ Showing local data — backend offline</div>' : '') +
-    items.map(item => {
-      const chain = item.mutation_chain || [];
-      return `<div class="mutation-section" style="margin-bottom:1rem;">
-        <div class="mutation-chain-title">🔄 ${(item.claim_text || item.claim || '').slice(0, 80)}</div>
-        <div style="font-size:11px;color:#9a3412;margin-bottom:8px;">Verdict: ${item.verdict} · Similarity: ${(item.mutation_similarity || '—')}</div>
-        ${chain.map(v => `<div class="mutation-variant">
-          <div class="mutation-variant-text">"${v.text || ''}"</div>
-          <div class="mutation-sim">sim: ${v.similarity} · ${v.verdict} · ${v.date || ''}</div>
+    const response = await fetch(BACKEND_URL + '/v1/mutation-chains', { signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw new Error();
+    const { chains } = await response.json();
+    container.innerHTML = chains.map(chain => `
+      <div class="mutation-section" style="margin-bottom:1rem">
+        <div class="mutation-chain-title">${escapeHtml(chain.original)}</div>
+        <div>${escapeHtml(chain.verdict)}</div>
+        ${chain.variants.map(v => `<div class="mutation-variant">
+          <div class="mutation-variant-text">${escapeHtml(v.text)}</div>
+          <div class="mutation-sim">${Math.round(v.similarity * 100)}% similarity · ${escapeHtml(v.verdict)} · ${escapeHtml(v.date?.slice(0, 10))}</div>
         </div>`).join('')}
-      </div>`;
-    }).join('');
+      </div>`).join('') || 'No related claims found yet.';
+  } catch {
+    container.textContent = 'Mutation history is unavailable.';
+  }
 }
 
-/* ─────────────────────────────────────────── */
-/*  SOURCE CREDIBILITY VIEW                    */
-/* ─────────────────────────────────────────── */
 async function loadSourceCredibility() {
   const container = document.getElementById('sourceCredibilityContent');
-  if (!container) return;
-  container.innerHTML = '<div style="font-size:12px;color:var(--gray-400);">Loading…</div>';
-
-  let sources = [];
+  container.textContent = 'Loading…';
   try {
-    const r = await fetch(BACKEND_URL + '/v1/history', {
-      signal: AbortSignal.timeout(6000),
-      headers: { 'Accept': 'application/json' },
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const data = await r.json();
-    // Aggregate sources from all history items
-    const srcMap = {};
-    (data.history || []).forEach(item => {
-      (item.sources || []).forEach(s => {
-        const key = s.domain || s.name;
-        if (!key) return;
-        if (!srcMap[key]) srcMap[key] = { ...s, count: 0, totalCred: 0 };
-        srcMap[key].count++;
-        srcMap[key].totalCred += (s.credibility || 0);
-      });
-    });
-    sources = Object.values(srcMap).sort((a, b) => b.totalCred / b.count - a.totalCred / a.count);
-  } catch (e) {
-    container.innerHTML = '<div class="empty-state"><div class="es-icon">🌐</div><div class="es-title">Backend offline</div><div class="es-text">Source credibility data is loaded from verification history. Start the backend to see this data.</div></div>';
-    return;
-  }
-
-  if (!sources.length) {
-    container.innerHTML = '<div class="empty-state"><div class="es-icon">🌐</div><div class="es-title">No source data yet</div><div class="es-text">Verify some claims to see source credibility scores here.</div></div>';
-    return;
-  }
-
-  const tierColors = { 1:'t1', 2:'t2', 3:'t3' };
-  const stanceIcons = { SUPPORTING:'🟢', CONTRADICTING:'🔴', NEUTRAL:'⚪' };
-  container.innerHTML = `<div class="sources-section">
-    <div class="section-title">Source Credibility Rankings (${sources.length} sources)</div>
-    ${sources.map(s => `
-      <div class="source-card">
-        <div class="source-favicon">${s.tier === 1 ? '🏛️' : s.tier === 2 ? '📰' : '📄'}</div>
-        <div class="source-info">
-          <div class="source-name">${s.name || s.domain || 'Unknown'}</div>
-          <div class="source-meta">
-            <span class="tier-badge ${tierColors[s.tier] || ''}">T${s.tier || '?'}</span>
-            <span class="source-date">Seen ${s.count}x</span>
-          </div>
-          <div class="credibility-bar-mini">
-            <div class="credibility-fill" style="width:${Math.round((s.totalCred / s.count) * 100)}%"></div>
-          </div>
-        </div>
-        <div style="text-align:right;font-family:'DM Mono',monospace;font-size:12px;color:var(--ink);">
-          ${Math.round((s.totalCred / s.count) * 100)}%
-        </div>
+    const response = await fetch(BACKEND_URL + '/v1/source-credibility', { signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw new Error();
+    const { sources } = await response.json();
+    sources.sort((a, b) => b.credibility - a.credibility);
+    container.innerHTML = `<div class="sources-section">
+      <div class="section-title">Publisher scores used for verification</div>
+      ${sources.map(source => `<div class="source-card">
+        <div class="source-info">${escapeHtml(source.domain)}</div>
+        <span class="tier-badge t${source.tier}">Tier ${source.tier}</span>
+        <strong>${Math.round(source.credibility * 100)}%</strong>
       </div>`).join('')}
-  </div>`;
+    </div>`;
+  } catch {
+    container.textContent = 'Publisher scores are unavailable.';
+  }
 }
 
-/* ─────────────────────────────────────────── */
-/*  HISTORY FULL VIEW                          */
-/* ─────────────────────────────────────────── */
 async function loadHistoryView() {
   const container = document.getElementById('historyViewContent');
   if (!container) return;
@@ -2937,9 +2882,9 @@ async function loadHistoryView() {
       <tbody>${items.map(row => {
         const v = (row.verdict || 'UNVERIFIED').toUpperCase();
         const color = vc[v] || 'var(--slate)';
-        const confPct = row.confidence ? Math.round(row.confidence * 100) + '%' : '—';
+        const confPct = row.confidence != null ? Math.round(row.confidence * 100) + '%' : '—';
         return `<tr style="border-bottom:1px solid var(--gray-100);">
-          <td style="padding:8px 6px;color:var(--gray-800);max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${(row.claim || row.claim_text || '').slice(0, 100)}</td>
+          <td style="padding:8px 6px;color:var(--gray-800);max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml((row.claim || row.claim_text || '').slice(0, 100))}</td>
           <td style="padding:8px 6px;"><span style="font-weight:700;color:${color};">${v}</span></td>
           <td style="padding:8px 6px;font-family:'DM Mono',monospace;font-size:12px;">${confPct}</td>
           <td style="padding:8px 6px;color:var(--gray-400);font-size:12px;white-space:nowrap;">${row.timestamp || ''}</td>
@@ -2947,7 +2892,7 @@ async function loadHistoryView() {
       }).join('')}</tbody>
     </table>`;
   } catch (e) {
-    container.innerHTML = '<div style="font-size:12px;color:var(--gray-400);padding:1rem;">Could not load history (backend offline?).</div>';
+    container.innerHTML = '<div style="font-size:12px;color:var(--gray-400);padding:1rem;">Verification history is unavailable.</div>';
   }
 }
 
@@ -2956,27 +2901,8 @@ async function loadHistoryView() {
 /* ─────────────────────────────────────────── */
 document.getElementById('emptyState').style.display = 'block';
 
-// Ping backend on load; also pre-fetch sidebar history
-(async function init() {
-  try {
-    const r = await fetch(BACKEND_URL + '/health', {
-      method: 'GET',
-      headers: { 'Accept': 'application/json' },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (r.ok) {
-      const data = await r.json();
-      console.info('[OSINTVerify] Backend healthy:', data.version, '| DB:', data.db, '| Redis:', data.redis);
-    } else {
-      console.warn('[OSINTVerify] Backend /health returned', r.status);
-    }
-  } catch (e) {
-    console.warn('[OSINTVerify] Backend unreachable at', BACKEND_URL,
-      '— start with: uvicorn main:app --reload --port 8000');
-  }
-  // Load sidebar history regardless of health check result
-  loadHistory();
-})();
+loadHistory();
+if (location.hash === '#dashboard' || location.pathname === '/dashboard') switchView('dashboard');
 </script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.min.js"></script>
@@ -3026,17 +2952,17 @@ function getReportData() {
 function exportHTML(d) {
   const sourceRows = (d.sources || []).map(s => `
     <tr>
-      <td>${s.name}</td>
-      <td>${s.domain}</td>
+      <td>${escapeHtml(s.name)}</td>
+      <td>${escapeHtml(s.domain)}</td>
       <td>Tier ${s.tier}</td>
       <td>${Math.round(s.credibility * 100)}%</td>
       <td style="color:${s.stance === 'SUPPORTING' ? '#15803d' : s.stance === 'CONTRADICTING' ? '#991b1b' : '#6b7280'}">${s.stance}</td>
-      <td>${s.date}</td>
+      <td>${escapeHtml(s.date)}</td>
     </tr>`).join('');
 
   const subRows = (d.sub_claims || []).map(sc => `
     <tr>
-      <td>${sc.text}</td>
+      <td>${escapeHtml(sc.text)}</td>
       <td style="font-weight:600;color:${sc.verdict === 'TRUE' ? '#15803d' : sc.verdict === 'FALSE' ? '#991b1b' : '#92400e'}">${sc.verdict}</td>
     </tr>`).join('');
 
@@ -3076,13 +3002,13 @@ function exportHTML(d) {
 
 <div class="verdict-card">
   <div class="verdict-label">${d.verdict}</div>
-  <div class="claim-text">"${d.claim_text}"</div>
+  <div class="claim-text">"${escapeHtml(d.claim_text)}"</div>
   <div class="conf-row">
     <div>Confidence: <span>${d.confPct}%</span></div>
-    <div>Type: <span>${d.claim_type || 'General'}</span></div>
+    <div>Type: <span>${escapeHtml(d.claim_type || 'General')}</span></div>
     <div>Processing: <span>${d.processing_ms || '—'}ms</span></div>
   </div>
-  ${(d.verdict_tags || []).length ? `<div class="tags">${(d.verdict_tags || []).map(t => `<span class="tag">${t}</span>`).join('')}</div>` : ''}
+  ${(d.verdict_tags || []).length ? `<div class="tags">${(d.verdict_tags || []).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
 </div>
 
 <h2>Evidence Support</h2>
@@ -3098,7 +3024,7 @@ function exportHTML(d) {
 </div>
 
 <h2>Explanation</h2>
-<p class="explanation">${d.explanation || 'No explanation available.'}</p>
+<p class="explanation">${escapeHtml(d.explanation || 'No explanation available.')}</p>
 
 ${(d.sources || []).length ? `
 <h2>Sources (${d.sources.length})</h2>

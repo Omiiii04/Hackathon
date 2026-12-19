@@ -21,6 +21,7 @@ const errorSection    = $("error-section");
 
 let selectedImageBase64 = null;
 let lastPayload = null;
+let requestId = 0;
 
 // ─── Init ────────────────────────────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", () => {
@@ -167,6 +168,7 @@ function processImageFile(file) {
 
 // ─── Verification Runner ──────────────────────────────────────────────────────
 async function runVerification(payload) {
+  const id = ++requestId;
   lastPayload = payload;
   showSection("progress");
   setProgress("Parsing claim…", 8);
@@ -181,7 +183,7 @@ async function runVerification(payload) {
     ["Generating explanation…", 90],
   ];
 
-  const stageTimer = runProgressStages(stages);
+  const stageTimer = runProgressStages(stages, id);
 
   try {
     let response;
@@ -201,8 +203,10 @@ async function runVerification(payload) {
     }
 
     clearInterval(stageTimer);
+    if (id !== requestId) return;
     setProgress("Verdict ready.", 100);
     await sleep(300);
+    if (id !== requestId) return;
 
     if (!response || !response.success) {
       showError(response?.error || "Backend returned an error. Is the server running?");
@@ -212,15 +216,16 @@ async function runVerification(payload) {
     renderResult(response.data, payload.type);
   } catch (err) {
     clearInterval(stageTimer);
+    if (id !== requestId) return;
     showError(`Connection failed: ${err.message}. Make sure the FastAPI backend is running on localhost:8000.`);
   }
 }
 
 // ─── Progress Simulation ──────────────────────────────────────────────────────
-function runProgressStages(stages) {
+function runProgressStages(stages, id) {
   let i = 0;
   return setInterval(() => {
-    if (i < stages.length) {
+    if (id === requestId && i < stages.length) {
       setProgress(stages[i][0], stages[i][1]);
       i++;
     }
@@ -235,25 +240,32 @@ function setProgress(label, pct) {
 // ─── Render Result ────────────────────────────────────────────────────────────
 function renderResult(data, inputType) {
   showSection("result");
+  for (const id of ["cached-label", "mutation-alert", "image-result-wrap", "subclaims-wrap", "no-evidence-state"]) {
+    $(id).style.display = "none";
+  }
+  $("ocr-text-result").textContent = "";
+  $("context-mismatch-result").textContent = "";
+  $("support-bar-wrap").querySelector(".bar-track").style.display = "";
+  $("support-bar-wrap").querySelector(".bar-legend").style.display = "";
 
   const verdict    = data.verdict || "UNVERIFIED";
   const conf       = data.confidence ?? 0;
-  const tag        = data.verdict_reason_tag || "";
+  const tag        = inputType === "url" ? data.claim_text : data.verdict_tags?.[0] || "";
   const exp        = data.explanation || "No explanation available.";
   const cached     = data.cached || false;
-  const mutation   = data.mutation_detected || false;
-  const mutText    = data.mutation_description || "";
+  const mutation   = data.is_mutation || false;
+  const mutText    = data.mutation_chain?.[0]?.original_text || "Similar claim detected";
   const subclaims  = data.sub_claims || [];
   const sources    = data.sources || [];
   const suppPct    = data.support_bar?.support_pct ?? null;
   const contrPct   = data.support_bar?.contradict_pct ?? null;
-  const totalEv    = data.total_evidence_items ?? -1;
+  const totalEv    = data.evidence_count ?? data.trace?.total_evidence_items ?? -1;
   const imgResult  = data.image_result || null;
 
   // Verdict badge
   const { emoji, cls } = verdictMeta(verdict);
   $("verdict-badge").innerHTML =
-    `<span class="badge ${cls}">${emoji} ${verdict}</span>`;
+    `<span class="badge ${cls}">${emoji} ${renderText(verdict)}</span>`;
   $("verdict-confidence").textContent = `Confidence: ${Math.round(conf * 100)}%`;
   $("verdict-tag").textContent = tag;
 
@@ -288,7 +300,7 @@ function renderResult(data, inputType) {
       const { emoji } = verdictMeta(sc.verdict);
       list.innerHTML += `<div class="sc-item">
         <span class="sc-emoji">${emoji}</span>
-        <span class="sc-text">${sc.claim_text}</span>
+        <span class="sc-text">${renderText(sc.text ?? sc.claim_text)}</span>
         <span class="sc-conf">${Math.round((sc.confidence || 0) * 100)}%</span>
       </div>`;
     });
@@ -314,7 +326,7 @@ function renderResult(data, inputType) {
     srcList.innerHTML += `<div class="src-item">
       <div>
         ${stanceIcon}
-        <a href="${src.url}" target="_blank" class="src-name">${src.name || src.url}</a>
+        ${sourceLink(src, "src-name")}
       </div>
       <div class="src-meta">Tier ${src.tier ?? "?"} · ${((src.credibility ?? 0) * 100).toFixed(0)}% credible</div>
     </div>`;

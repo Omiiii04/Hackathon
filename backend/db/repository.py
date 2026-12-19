@@ -8,9 +8,11 @@ import hashlib
 import json
 import logging
 from typing import List, Optional
-from uuid import UUID
 
 import asyncpg
+
+from credibility import get_credibility_tier
+from pipeline.diversity import extract_domain
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +26,7 @@ def _md5(text: str) -> str:
 async def upsert_claim(
     pool: asyncpg.Pool,
     text: str,
-    embedding: list,        # list[float] length 384
+    embedding: Optional[list],  # No embedding on empty searches
     claim_type: str = "general",
     entities: list = None,
     intent: str = "unknown",
@@ -32,17 +34,12 @@ async def upsert_claim(
     """Insert or get existing claim. Returns claim UUID as string."""
     text_hash = _md5(text)
     async with pool.acquire() as conn:
-        # Try to find existing
-        existing = await conn.fetchrow(
-            "SELECT id FROM claims WHERE text_hash = $1", text_hash
-        )
-        if existing:
-            return str(existing["id"])
-
         row = await conn.fetchrow(
             """
             INSERT INTO claims (text, text_hash, embedding, claim_type, entities, intent)
             VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (text_hash) DO UPDATE
+                SET embedding = COALESCE(claims.embedding, EXCLUDED.embedding)
             RETURNING id
             """,
             text,
@@ -87,7 +84,7 @@ async def save_report(pool: asyncpg.Pool, claim_id: str, result: dict) -> str:
     Persist a VerdictResult dict as a report.
     Returns the new report UUID.
     """
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """
             INSERT INTO reports (
@@ -115,23 +112,27 @@ async def save_report(pool: asyncpg.Pool, claim_id: str, result: dict) -> str:
         )
         report_id = str(row["id"])
 
-    # Save normalised source rows
-    sources = result.get("sources", [])
-    if sources and claim_id:
-        async with pool.acquire() as conn:
-            for s in sources:
-                await conn.execute(
-                    """
-                    INSERT INTO sources (report_id, domain, source_name, url, credibility, stance)
-                    VALUES ($1,$2,$3,$4,$5,$6)
-                    """,
-                    report_id,
-                    s.get("domain", ""),
-                    s.get("name", s.get("source", "")),
-                    s.get("url", ""),
-                    float(s.get("credibility", 0.4)),
-                    s.get("stance", "NEUTRAL"),
-                )
+        for source in result.get("sources", []):
+            score = source.get("credibility_score", source.get("credibility", 0.4))
+            if isinstance(score, str):
+                score = {"HIGH": 0.9, "MEDIUM": 0.65, "LOW": 0.35}.get(score, 0.4)
+            await conn.execute(
+                """
+                INSERT INTO sources (
+                    report_id, domain, source_name, url, credibility, stance,
+                    tier, stance_confidence, semantic_similarity
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                """,
+                report_id,
+                source.get("domain") or extract_domain(source.get("url", "")),
+                source.get("name") or source.get("source", ""),
+                source.get("url", ""),
+                score,
+                source.get("stance", "NEUTRAL"),
+                get_credibility_tier(score),
+                source.get("stance_confidence", 0.5),
+                source.get("semantic_similarity", 0.5),
+            )
 
     return report_id
 
@@ -181,6 +182,42 @@ async def save_mutation(
             mutated_id,
             similarity,
         )
+
+
+async def get_recent_chains(pool: asyncpg.Pool) -> List[dict]:
+    """Group recent variant pairs with each claim's most recent verdict."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT c.id AS original_id, c.text AS original, c.created_at AS first_seen,
+                   r.verdict, r.confidence, v.text, m.similarity, m.detected_at AS date,
+                   vr.verdict AS variant_verdict
+            FROM mutation_chains m
+            JOIN claims c ON c.id = m.original_claim_id
+            JOIN claims v ON v.id = m.mutated_claim_id
+            LEFT JOIN LATERAL (
+                SELECT verdict, confidence FROM reports WHERE claim_id = c.id
+                ORDER BY created_at DESC LIMIT 1
+            ) r ON true
+            LEFT JOIN LATERAL (
+                SELECT verdict FROM reports WHERE claim_id = v.id
+                ORDER BY created_at DESC LIMIT 1
+            ) vr ON true
+            ORDER BY m.detected_at DESC LIMIT 100
+            """
+        )
+    groups = {}
+    for row in rows:
+        group = groups.setdefault(row["original_id"], {
+            "original": row["original"], "first_seen": row["first_seen"],
+            "verdict": row["verdict"] or "UNVERIFIED", "confidence": row["confidence"],
+            "variants": [],
+        })
+        group["variants"].append({
+            "text": row["text"], "date": row["date"], "similarity": row["similarity"],
+            "verdict": row["variant_verdict"] or "UNVERIFIED",
+        })
+    return list(groups.values())
 
 
 async def get_mutation_chain(pool: asyncpg.Pool, claim_id: str) -> List[dict]:

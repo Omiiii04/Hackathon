@@ -10,6 +10,7 @@ All table creation is handled by infra/init.sql which Docker runs
 automatically on first container start. This module's create_all_tables()
 is a programmatic fallback (useful when connecting to a pre-existing DB).
 """
+import asyncio
 import logging
 from typing import Optional
 
@@ -21,59 +22,28 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 _pool: Optional[asyncpg.Pool] = None
+_pool_lock = asyncio.Lock()
 
 
 async def get_pool() -> asyncpg.Pool:
-    """
-    Returns (or creates) the shared asyncpg connection pool.
-    Connects to the Docker Postgres container via DATABASE_URL in .env.
-    """
+    """Share one pool, including when concurrent requests reconnect."""
     global _pool
-    if _pool is None:
-        logger.info(f"[DB] Connecting: {_sanitise_url(settings.database_url)}")
-        try:
+    async with _pool_lock:
+        if _pool is None:
+            logger.info("[DB] Connecting: %s", _sanitise_url(settings.database_url))
             _pool = await asyncpg.create_pool(
                 settings.database_url,
-                min_size=2,
+                min_size=1,
                 max_size=10,
                 command_timeout=30,
-                # pgvector type codec registration
-                # init=_register_vector_codec,
+                init=_register_vector_codec,
             )
-
-            async with _pool.acquire() as conn:
-                await register_vector(conn)
-
-
-            logger.info("[DB] ✅ Connection pool ready")
-        except Exception as e:
-            logger.error(f"[DB] ❌ Connection failed: {e}")
-            raise
     return _pool
 
 
 async def _register_vector_codec(conn: asyncpg.Connection):
-    """Register pgvector's vector type with asyncpg so we can pass Python lists."""
     await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-    await conn.set_type_codec(
-        "vector",
-        encoder=_encode_vector,
-        decoder=_decode_vector,
-        schema="pg_catalog",
-        format="text",
-    )
-
-
-def _encode_vector(value) -> str:
-    """Encode a Python list[float] as Postgres vector literal '[1.0,2.0,...]'"""
-    if hasattr(value, "tolist"):   # numpy array
-        value = value.tolist()
-    return "[" + ",".join(str(float(x)) for x in value) + "]"
-
-
-def _decode_vector(value: str) -> list:
-    """Decode a Postgres vector string back to Python list[float]."""
-    return [float(x) for x in value.strip("[]").split(",")]
+    await register_vector(conn)
 
 
 def _sanitise_url(url: str) -> str:

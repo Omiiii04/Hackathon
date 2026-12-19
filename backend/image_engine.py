@@ -2,14 +2,17 @@ import io
 import base64
 import requests
 from PIL import Image
-import easyocr
-import torch
+from functools import lru_cache
 
-print("[ImageEngine] Loading EasyOCR fallback models...")
-reader = easyocr.Reader(['en'], gpu=torch.cuda.is_available())
+from config import settings
 
-print("[ImageEngine] EasyOCR loaded successfully ✅")
-print("[ImageEngine] Priority = LM Studio Vision API -> EasyOCR Fallback")
+
+@lru_cache(maxsize=1)
+def _ocr_reader():
+    import easyocr
+    import torch
+    return easyocr.Reader(["en"], gpu=torch.cuda.is_available(), download_enabled=not settings.offline_mode)
+
 
 def extract_claim_from_image(image_bytes: bytes) -> str:
     """
@@ -18,7 +21,10 @@ def extract_claim_from_image(image_bytes: bytes) -> str:
     2. Falling back to EasyOCR if the LM Studio server is offline
     """
     try:
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        with Image.open(io.BytesIO(image_bytes)) as source:
+            if source.width * source.height > 25_000_000:
+                return ""
+            image = source.convert("RGB")
     except Exception as e:
         print(f"[ImageEngine] Failed to read image bytes: {e}")
         return ""
@@ -34,7 +40,7 @@ def extract_claim_from_image(image_bytes: bytes) -> str:
     
     try:
         # Dynamically fetch the loaded model names from LM Studio
-        models_resp = requests.get("http://localhost:1234/v1/models", timeout=3)
+        models_resp = requests.get(f"{settings.lm_studio_base_url}/models", timeout=3)
         models_data = models_resp.json()
         loaded_models = [m["id"] for m in models_data.get("data", [])]
         
@@ -50,7 +56,7 @@ def extract_claim_from_image(image_bytes: bytes) -> str:
             print(f"[ImageEngine] LM Studio trying model: {target_model}")
             
             response = requests.post(
-                "http://localhost:1234/v1/chat/completions",
+                f"{settings.lm_studio_base_url}/chat/completions",
                 json={
                     "model": target_model,
                     "messages": [
@@ -73,7 +79,7 @@ def extract_claim_from_image(image_bytes: bytes) -> str:
                     "max_tokens": 100,
                     "temperature": 0.1
                 },
-                timeout=120
+                timeout=settings.lm_studio_timeout
             )
             
             # If successful, parse it!
@@ -106,7 +112,7 @@ def extract_claim_from_image(image_bytes: bytes) -> str:
     import numpy as np
     img_np = np.array(image)
     
-    ocr_results = reader.readtext(img_np, detail=0)
+    ocr_results = _ocr_reader().readtext(img_np, detail=0)
     text = " ".join(ocr_results).strip()
     
     if len(text) > 0:

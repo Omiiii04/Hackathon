@@ -58,8 +58,8 @@ async def detect_mutation(
         try:
             await save_mutation(
                 pool,
-                original_claim_id=str(s["id"]),
-                mutated_claim_id=claim_id,
+                original_id=str(s["id"]),
+                mutated_id=claim_id,
                 similarity=float(s["similarity"]),
             )
         except Exception as e:

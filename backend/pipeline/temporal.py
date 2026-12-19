@@ -29,12 +29,14 @@ def parse_datetime(value) -> Optional[dt.datetime]:
     if value in (None, "", 0):
         return None
     if isinstance(value, dt.datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(dt.timezone.utc)
         return value.replace(tzinfo=None)
     if isinstance(value, dt.date):
         return dt.datetime.combine(value, dt.time.min)
     if isinstance(value, (int, float)):
         try:
-            return dt.datetime.utcfromtimestamp(float(value))
+            return dt.datetime.fromtimestamp(float(value), dt.timezone.utc).replace(tzinfo=None)
         except Exception:
             return None
 
@@ -43,7 +45,8 @@ def parse_datetime(value) -> Optional[dt.datetime]:
         return None
 
     for parser in (
-        lambda s: dt.datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None),
+        lambda s: parse_datetime(dt.datetime.fromisoformat(s.replace("Z", "+00:00"))),
+        lambda s: dt.datetime.strptime(s, "%Y%m%dT%H%M%SZ"),
         lambda s: dt.datetime.strptime(s[:14], "%Y%m%d%H%M%S"),
         lambda s: dt.datetime.strptime(s[:10], "%Y-%m-%d"),
     ):
@@ -58,13 +61,13 @@ def days_ago_from_datetime(value, now: Optional[dt.datetime] = None) -> Optional
     parsed = parse_datetime(value)
     if parsed is None:
         return None
-    now = now or dt.datetime.utcnow()
+    now = parse_datetime(now or dt.datetime.now(dt.timezone.utc))
     return max(0, int((now - parsed).total_seconds() // 86400))
 
 
 def extract_temporal_context(claim: str, now: Optional[dt.date] = None) -> TemporalContext:
     """Extract an explicit event date or a recent-time intent."""
-    utterance_date = now or dt.date.today()
+    utterance_date = now or dt.datetime.now(dt.timezone.utc).date()
     if not claim:
         return TemporalContext(event_date=None, utterance_date=utterance_date)
 
@@ -146,10 +149,6 @@ def annotate_temporal_alignment(evidence: Iterable, claim: str) -> dict:
 
     for item in evidence:
         source_dt = parse_datetime(getattr(item, "published_at", None))
-        if source_dt is None:
-            days_ago = getattr(item, "published_days_ago", None)
-            if days_ago is not None:
-                source_dt = dt.datetime.utcnow() - dt.timedelta(days=int(days_ago))
 
         alignment, flag = _alignment_for_dates(
             context.event_date,
@@ -161,10 +160,10 @@ def annotate_temporal_alignment(evidence: Iterable, claim: str) -> dict:
         if flag and flag not in item.risk_flags:
             item.risk_flags.append(flag)
         if source_dt is not None:
-            item.published_at = item.published_at or source_dt.date().isoformat()
+            item.published_at = source_dt.date().isoformat()
             item.published_days_ago = max(
                 0,
-                int((dt.datetime.utcnow().date() - source_dt.date()).days),
+                (context.utterance_date - source_dt.date()).days,
             )
             if getattr(item, "stance", "NEUTRAL") != "NEUTRAL":
                 dated_alignments.append(item.temporal_alignment)

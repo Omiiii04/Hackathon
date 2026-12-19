@@ -3,7 +3,7 @@ backend/cache/redis_client.py
 -------------------------------
 Redis async client for result caching and WebSocket pub/sub.
 
-Cache key schema:  claim:{md5(claim_text)}
+Cache key schema:  claim:v2:{md5(claim_text)}
 TTL:               7 days (604800 seconds)
 """
 import hashlib
@@ -45,7 +45,7 @@ async def close_redis():
 
 def _cache_key(claim: str) -> str:
     digest = hashlib.md5(claim.strip().lower().encode()).hexdigest()
-    return f"claim:{digest}"
+    return f"claim:v2:{digest}"
 
 
 def _job_key(job_id: str) -> str:
@@ -96,14 +96,16 @@ async def cache_result(claim: str, result: dict, ttl_days: int = None) -> bool:
 
 # ── Job state management ──────────────────────────────────────────────────────
 
-async def set_job_status(job_id: str, status: str, data: dict = None, ttl: int = 3600):
+async def set_job_status(job_id: str, status: str, data: dict = None, ttl: int = 3600) -> bool:
     """Store job status in Redis (1h TTL by default)."""
     try:
         r = await get_redis()
         payload = {"status": status, "data": data or {}}
         await r.setex(_job_key(job_id), ttl, json.dumps(payload, default=str))
+        return True
     except Exception as e:
         logger.warning(f"[Cache] job status error: {e}")
+        return False
 
 
 async def get_job_status(job_id: str) -> Optional[dict]:
@@ -130,20 +132,27 @@ async def publish_stage(job_id: str, message: dict):
 
 
 async def subscribe_stages(job_id: str):
-    """Return an async generator yielding stage messages for a job."""
+    """Recover missed terminal events by polling after subscribe and on idle."""
+    redis = await get_redis()
+    pubsub = redis.pubsub()
     try:
-        r = await get_redis()
-        pubsub = r.pubsub()
-        channel = _stage_channel(job_id)
-        await pubsub.subscribe(channel)
-        async for message in pubsub.listen():
-            if message["type"] == "message":
-                try:
-                    yield json.loads(message["data"])
-                except Exception:
-                    pass
-    except Exception as e:
-        logger.warning(f"[Cache] subscribe error: {e}")
+        await pubsub.subscribe(_stage_channel(job_id))
+        while True:
+            job = await get_job_status(job_id)
+            if not job:
+                yield {"type": "error", "error": "Job unavailable or expired."}
+                return
+            if job["status"] == "complete":
+                yield {"type": "complete", "result": job.get("data", {})}
+                return
+            if job["status"] == "failed":
+                yield {"type": "error", "error": job.get("data", {}).get("error", "Job failed.")}
+                return
+            message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=2)
+            if message and message["type"] == "message":
+                yield json.loads(message["data"])
+    finally:
+        await pubsub.aclose()
 
 
 # ── Utility ───────────────────────────────────────────────────────────────────

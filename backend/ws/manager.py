@@ -9,8 +9,7 @@ How it works:
   3. Celery worker publishes stage events via cache.redis_client.publish_stage()
   4. Manager forwards them to the connected WebSocket client
 """
-import asyncio
-import json
+from contextlib import aclosing
 import logging
 from typing import Dict, Optional
 
@@ -44,7 +43,7 @@ class ConnectionManager:
                 await ws.send_json(data)
             except Exception as e:
                 logger.warning(f"[WS] Send failed for {job_id}: {e}")
-                self.disconnect(job_id)
+                raise WebSocketDisconnect() from e
 
     async def broadcast_stage(
         self,
@@ -85,34 +84,22 @@ class ConnectionManager:
         await self.send_json(job_id, payload)
 
 
-# Module-level singleton
-manager = ConnectionManager()
-
-
 async def listen_for_job(job_id: str, websocket: WebSocket):
-    """
-    WebSocket endpoint handler.
-    Subscribes to Redis pub/sub for job events and forwards them to the client.
-    Also polls job status in case pub/sub messages were missed.
-    """
-    from cache.redis_client import subscribe_stages, get_job_status
+    """Each subscriber owns its connection, even when two tabs follow one job."""
+    from cache.redis_client import subscribe_stages
 
+    manager = ConnectionManager()
     await manager.connect(job_id, websocket)
-
     try:
-        # Check if job already finished before we connected
-        existing = await get_job_status(job_id)
-        if existing and existing.get("status") == "complete":
-            await manager.send_result(job_id, existing.get("data", {}))
-            return
-        if existing and existing.get("status") == "failed":
-            await manager.send_error(job_id, existing.get("data", {}).get("error", "Unknown error"))
-            return
-
-        # Subscribe to future events
-        async for event in subscribe_stages(job_id):
-            event_type = event.get("type", "stage")
-            if event_type == "stage":
+        async with aclosing(subscribe_stages(job_id)) as events:
+            async for event in events:
+                event_type = event.get("type", "stage")
+                if event_type == "complete":
+                    await manager.send_result(job_id, event.get("result", {}))
+                    break
+                if event_type == "error":
+                    await manager.send_error(job_id, event.get("error", "Unknown error"))
+                    break
                 await manager.broadcast_stage(
                     job_id,
                     stage=event.get("stage", ""),
@@ -120,17 +107,10 @@ async def listen_for_job(job_id: str, websocket: WebSocket):
                     data=event.get("data"),
                     progress=event.get("progress", 0),
                 )
-            elif event_type == "complete":
-                await manager.send_result(job_id, event.get("result", {}))
-                break
-            elif event_type == "error":
-                await manager.send_error(job_id, event.get("error", "Unknown error"))
-                break
-
     except WebSocketDisconnect:
-        logger.info(f"[WS] Client for {job_id} disconnected early")
-    except Exception as e:
-        logger.error(f"[WS] Error for {job_id}: {e}")
-        await manager.send_error(job_id, str(e))
+        logger.info("[WS] Client for job %s disconnected", job_id)
+    except Exception:
+        logger.exception("[WS] Error for job %s", job_id)
+        await manager.send_error(job_id, "Job updates are unavailable.")
     finally:
         manager.disconnect(job_id)

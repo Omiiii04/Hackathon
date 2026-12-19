@@ -9,6 +9,7 @@
   // ─── Panel State ────────────────────────────────────────────────────────────
   let panelEl = null;
   let currentPayload = null;
+  let requestId = 0;
 
   // ─── Listen for messages from background ───────────────────────────────────
   chrome.runtime.onMessage.addListener((msg) => {
@@ -37,6 +38,10 @@
 
     // Close button
     panelEl.querySelector("#osint-close").addEventListener("click", hidePanel);
+
+    panelEl.querySelector("#osint-retry-btn").addEventListener("click", () => {
+      if (currentPayload) startVerification(currentPayload);
+    });
 
     // Drag to resize
     initResize();
@@ -105,7 +110,7 @@
               <span id="osint-contradict-pct" class="osint-contradict-text"></span>
             </div>
             <div id="osint-no-evidence-placeholder" style="display:none">
-              <div class="osint-empty-bar">No evidence collected yet</div>
+              <div class="osint-empty-bar">No supporting or contradicting evidence</div>
             </div>
           </div>
 
@@ -157,6 +162,7 @@
 
   // ─── Start Verification ─────────────────────────────────────────────────────
   async function startVerification(payload) {
+    const id = ++requestId;
     resetPanel();
 
     // Show claim preview
@@ -165,56 +171,28 @@
       preview.textContent = `"${payload.claim.slice(0, 120)}${payload.claim.length > 120 ? "…" : ""}"`;
       preview.style.display = "block";
     } else if (payload.type === "image") {
-      preview.innerHTML = `<img src="${payload.imageUrl}" alt="Image to verify" style="max-width:100%;border-radius:6px;margin-top:8px;">`;
+      preview.innerHTML = `<img src="${renderText(payload.imageUrl)}" alt="Image to verify" style="max-width:100%;border-radius:6px;margin-top:8px;">`;
       preview.style.display = "block";
     } else {
       preview.textContent = `URL: ${payload.url?.slice(0, 80)}…`;
       preview.style.display = "block";
     }
 
-    // Simulate UX buffer stages (FR-67 to FR-72)
-    await simulateProgress();
-
-    // Call backend
-    updateProgress("Contacting verification engine…", 80);
-
-    let result;
-    if (payload.type === "image") {
-      result = await chrome.runtime.sendMessage({
-        type: "VERIFY_IMAGE",
-        payload
+    updateProgress("Verifying claim…", 35);
+    try {
+      const result = await chrome.runtime.sendMessage({
+        type: payload.type === "image" ? "VERIFY_IMAGE" : "VERIFY_CLAIM",
+        payload,
       });
-    } else {
-      result = await chrome.runtime.sendMessage({
-        type: "VERIFY_CLAIM",
-        payload
-      });
-    }
-
-    updateProgress("Verdict ready.", 100);
-    await sleep(300);
-
-    if (!result || !result.success) {
-      showError(result?.error || "Unknown error from verification backend.");
-      return;
-    }
-
-    renderResult(result.data, payload.type);
-  }
-
-  // UX Buffer — simulate progress stream (FR-68)
-  async function simulateProgress() {
-    const stages = [
-      ["Parsing claim…", 10],
-      ["Querying OSINT sources…", 25],
-      ["Checking fact databases…", 40],
-      ["Running NLI stance classifier…", 55],
-      ["Scoring evidence…", 70],
-      ["Computing verdict…", 78],
-    ];
-    for (const [label, pct] of stages) {
-      updateProgress(label, pct);
-      await sleep(250 + Math.random() * 200);
+      if (id !== requestId) return;
+      if (!result?.success) {
+        showError(result?.error || "Verification failed.");
+        return;
+      }
+      if (payload.type === "url") preview.textContent = result.data.claim_text;
+      renderResult(result.data, payload.type);
+    } catch (error) {
+      if (id === requestId) showError(error.message);
     }
   }
 
@@ -222,26 +200,30 @@
   function renderResult(data, inputType) {
     setSection("osint-progress-section", false);
     setSection("osint-result-section", true);
+    for (const id of ["osint-mutation-alert", "osint-subclaims-section", "osint-image-section", "osint-cached-badge"]) {
+      setSection(id, false);
+    }
+    setSection("osint-top-insight-section", Boolean(data.top_insight));
 
     const verdict   = data.verdict || "UNVERIFIED";
     const conf      = data.confidence ?? 0;
-    const tag       = data.verdict_reason_tag || "";
+    const tag       = data.verdict_tags?.[0] || "";
     const exp       = data.explanation || "";
     const insight   = data.top_insight || "";
     const cached    = data.cached || false;
-    const mutation  = data.mutation_detected || false;
-    const mutText   = data.mutation_description || "";
+    const mutation  = data.is_mutation || false;
+    const mutText   = data.mutation_chain?.[0]?.original_text || "Similar claim detected";
     const subclaims = data.sub_claims || [];
     const sources   = data.sources || [];
     const supportPct    = data.support_bar?.support_pct ?? null;
     const contradictPct = data.support_bar?.contradict_pct ?? null;
-    const totalEvidence = data.total_evidence_items ?? -1;
+    const totalEvidence = data.evidence_count ?? data.trace?.total_evidence_items ?? -1;
     const imageResult   = data.image_result || null;
 
     // Verdict badge
     const { emoji, cls } = verdictMeta(verdict);
     panelEl.querySelector("#osint-verdict-badge").innerHTML =
-      `<span class="osint-badge ${cls}">${emoji} ${verdict}</span>`;
+      `<span class="osint-badge ${cls}">${emoji} ${renderText(verdict)}</span>`;
     panelEl.querySelector("#osint-confidence-label").textContent =
       `Confidence: ${Math.round(conf * 100)}%`;
     panelEl.querySelector("#osint-verdict-tag").textContent = tag;
@@ -283,10 +265,6 @@
       panelEl.querySelector("#osint-cached-badge").style.display = "block";
     }
 
-    // Retry button
-    panelEl.querySelector("#osint-retry-btn")?.addEventListener("click", () => {
-      if (currentPayload) startVerification(currentPayload);
-    });
   }
 
   // ─── Support Bar ─────────────────────────────────────────────────────────────
@@ -326,7 +304,7 @@
       item.className = "osint-subclaim-item";
       item.innerHTML = `
         <span class="osint-sc-emoji">${emoji}</span>
-        <span class="osint-sc-text">${sc.claim_text}</span>
+        <span class="osint-sc-text">${renderText(sc.text ?? sc.claim_text)}</span>
         <span class="osint-sc-conf">${Math.round((sc.confidence || 0) * 100)}%</span>
       `;
       list.appendChild(item);
@@ -342,23 +320,24 @@
     const revEl = panelEl.querySelector("#osint-image-reverse");
     const ctxEl = panelEl.querySelector("#osint-image-context");
 
+    ocrEl.textContent = revEl.textContent = ctxEl.textContent = "";
     if (imageResult.ocr_text) {
-      ocrEl.innerHTML = `<strong>Extracted Text (OCR):</strong><blockquote>${imageResult.ocr_text.slice(0, 300)}</blockquote>`;
+      ocrEl.innerHTML = `<strong>Extracted Text (OCR):</strong><blockquote>${renderText(imageResult.ocr_text.slice(0, 300))}</blockquote>`;
     }
 
     if (imageResult.reverse_search_matches?.length) {
       revEl.innerHTML = `<strong>Reverse Image Matches:</strong>`;
       imageResult.reverse_search_matches.slice(0, 3).forEach(m => {
         revEl.innerHTML += `<div class="osint-rev-match">
-          <a href="${m.url}" target="_blank" rel="noopener">${m.title || m.url}</a>
-          <span class="osint-rev-date">${m.published_at || ""}</span>
+          ${sourceLink(m)}
+          <span class="osint-rev-date">${renderText(m.published_at)}</span>
         </div>`;
       });
     }
 
     if (imageResult.context_mismatch) {
       ctxEl.innerHTML = `<div class="osint-mismatch-alert">
-        🕐 <strong>Context Mismatch:</strong> ${imageResult.mismatch_description || "Image predates claimed event by 30+ days."}
+        🕐 <strong>Context Mismatch:</strong> ${renderText(imageResult.mismatch_description) || "Image predates claimed event by 30+ days."}
       </div>`;
     }
   }
@@ -383,10 +362,10 @@
       item.innerHTML = `
         <div class="osint-source-header">
           ${stanceIcon}
-          <a href="${src.url}" target="_blank" rel="noopener" class="osint-source-name">${src.name || src.url}</a>
+          ${sourceLink(src, "osint-source-name")}
           ${shift}
         </div>
-        <div class="osint-source-snippet">${(src.snippet || "").slice(0, 120)}…</div>
+        <div class="osint-source-snippet">${renderText((src.snippet || "").slice(0, 120))}</div>
         <div class="osint-source-meta">Tier ${src.tier ?? "?"} · Credibility: ${((src.credibility ?? 0) * 100).toFixed(0)}%</div>
       `;
       list.appendChild(item);

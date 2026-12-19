@@ -69,25 +69,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 // ─── Open Side Panel (inject into tab) ───────────────────────────────────────
 
 async function openPanel(tab, payload) {
-  // Store payload so popup/panel can read it
-  await chrome.storage.session.set({ pendingVerification: payload });
-
-  // Inject panel into the page if not already present
-  await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    func: injectPanel
-  });
-
-  // Send message to content script to show panel with payload
-  chrome.tabs.sendMessage(tab.id, {
-    type: "OPEN_PANEL",
-    payload
-  });
-}
-
-// This runs in the page context
-function injectPanel() {
-  if (document.getElementById("osint-verifier-panel")) return; // already injected
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: "OPEN_PANEL", payload });
+  } catch {
+    // Restricted tabs cannot host the panel. Offer the request in the popup instead.
+    await chrome.storage.session.set({ pendingVerification: payload });
+  }
 }
 
 // ─── Message Listener (from content / popup) ─────────────────────────────────
@@ -112,81 +99,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // ─── Text/URL Verification ────────────────────────────────────────────────────
 
-async function handleVerification(payload) {
+function handleVerification(payload) {
+  return verify(payload.type === "url"
+    ? { input_type: "url", claim: payload.url }
+    : { input_type: "text", claim: payload.claim });
+}
+
+function handleImageVerification({ imageUrl }) {
+  return verify(imageUrl?.startsWith("data:")
+    ? { input_type: "image", image_base64: imageUrl }
+    : { input_type: "image", image_url: imageUrl });
+}
+
+async function verify(body) {
   try {
-    const body = payload.type === "url"
-      ? { url: payload.url }
-      : { claim: payload.claim };
-
-    const endpoint = payload.type === "url"
-      ? `${API_BASE}/verify/url`
-      : `${API_BASE}/verify/text`;
-
-    const resp = await fetch(endpoint, {
+    const response = await fetch(`${API_BASE}/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
     });
-
-    if (!resp.ok) {
-      const err = await resp.text();
-      return { success: false, error: `Server error ${resp.status}: ${err}` };
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      return { success: false, error: typeof error?.detail === "string"
+        ? error.detail : `Verification failed (HTTP ${response.status})` };
     }
-
-    const data = await resp.json();
-    return { success: true, data };
+    return { success: true, data: await response.json() };
   } catch (err) {
     return { success: false, error: err.message };
   }
-}
-
-// ─── Image Verification ───────────────────────────────────────────────────────
-
-async function handleImageVerification(payload) {
-  try {
-    let imageData;
-
-    if (payload.imageUrl.startsWith("data:")) {
-      // Already base64
-      imageData = payload.imageUrl;
-    } else {
-      // Fetch image and convert to base64
-      const imgResp = await fetch(payload.imageUrl);
-      const blob = await imgResp.blob();
-      imageData = await blobToBase64(blob);
-    }
-
-    const body = {
-      image_base64: imageData,
-      source_url: payload.imageUrl,
-      page_url: payload.pageUrl || ""
-    };
-
-    const resp = await fetch(`${API_BASE}/verify/image`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-
-    if (!resp.ok) {
-      const err = await resp.text();
-      return { success: false, error: `Server error ${resp.status}: ${err}` };
-    }
-
-    const data = await resp.json();
-    return { success: true, data };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-}
-
-function blobToBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => resolve(reader.result);
-    reader.onerror = reject;
-    reader.readAsDataURL(blob);
-  });
 }
 
 // ─── WebSocket Helper (for content script to use via messaging) ───────────────

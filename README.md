@@ -1,6 +1,6 @@
 # OSINT Multimodal Verification Engine
 
-An autonomous, serverless-ready multimodal AI engine and verification pipeline for real-time claim investigation, rumor tracking, image OCR context validation, and stance classification.
+An autonomous, serverless-ready multimodal AI engine and verification pipeline for real-time claim investigation, rumor tracking, image text extraction, and stance classification.
 
 ---
 
@@ -26,7 +26,7 @@ An autonomous, serverless-ready multimodal AI engine and verification pipeline f
 
 ## Overview
 
-The **OSINT Multimodal Verification Engine** is an automated claim verification system built to ingest text claims, article URLs, and media images across multiple languages. It scours web data sources, performs vector semantic similarity search, evaluates stance using local zero-shot machine learning models, dynamically scores source credibility, and generates human-readable explanations using local or cloud LLMs.
+The **OSINT Multimodal Verification Engine** is an automated claim verification system built to ingest text claims, article URLs, and media images across multiple languages. It scours web data sources, performs vector semantic similarity search, evaluates stance using local zero-shot machine learning models, scores publisher domains, and generates human-readable explanations using local or cloud LLMs.
 
 The platform consists of:
 1. **FastAPI Backend (`backend/`)**: Provides REST endpoints (`/verify`, `/v1/verify`, `/v1/status/{job_id}`, `/v1/history`, `/v1/metrics`, `/health`) and WebSockets (`/ws/{job_id}`) for asynchronous task orchestration via Celery & Redis.
@@ -39,7 +39,7 @@ The platform consists of:
 ## Features
 
 - 🌍 **Multilingual Ingestion & Translation**: Detects input text language (`langdetect`) and normalizes claims via `deep-translator` before querying OSINT search interfaces.
-- 📸 **Multimodal Image Processing**: Extracts embedded image text using `EasyOCR` and `Pillows`, executing context-mismatch and reverse-image evidence analysis.
+- 📸 **Multimodal Image Processing**: Extracts text or a caption with a configured vision model, with EasyOCR as a fallback. Verification applies to the extracted claim.
 - ⚖️ **Zero-Shot Stance Classification**: Evaluates web evidence using PyTorch and `facebook/bart-large-mnli` stance classification (`SUPPORTING`, `CONTRADICTING`, `NEUTRAL`).
 - 🎯 **Deterministic Verdict Computation**: Computes mathematically grounded verdicts (`TRUE`, `FALSE`, `MISLEADING`, `CONFLICTING`, `UNVERIFIED`) based on multi-domain stance aggregation and credibility tiers.
 - 🧠 **Local & Cloud LLM Synthesis**: Generates 4-sentence factual summaries using local LM Studio inference servers (e.g. DeepSeek-R1, Qwen-VL) with optional fallback to Google Gemini (`google-genai`).
@@ -242,7 +242,7 @@ From the `backend/` directory with your virtual environment activated:
 uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-The server initializes PostgreSQL, Redis connection pools, BART-MNLI weights, and MiniLM embedding models upon startup.
+The server attempts to connect to PostgreSQL and Redis on startup. It also warms up BART-MNLI and MiniLM unless offline mode is enabled.
 
 ### 2. Running Celery Worker (Optional Asynchronous Task Processing)
 
@@ -266,7 +266,19 @@ From the `frontend/` directory:
 npm start
 ```
 
-Access the React dashboard at `http://localhost:3000`.
+Access the dashboard at `http://localhost:3000`. The verification interface and report exports live in `frontend/public/index.html`. React mounts the service status panel from `frontend/src/index.js`.
+
+For a single local server, run `npm run build` in `frontend/` before starting FastAPI. Visit `http://localhost:8000/` to verify claims or `http://localhost:8000/dashboard` for metrics.
+
+### Verification behavior
+
+- Paste text or a public HTTP(S) article URL. The backend checks the first headline, falling back to the Open Graph title or page title. It reads static HTML up to 2 MiB on default web ports. For pages rendered by JavaScript, paste the claim directly.
+- Text claims are limited to 20,000 characters. Images are limited to 10 MiB and 25 megapixels. Check the extracted text before relying on a result.
+- A definitive single-claim verdict requires evidence taking a position from at least two independent publisher domains. The early exit also requires corroborating tier-one publishers. Source scores are configured in `backend/credibility.py`.
+- `OFFLINE_MODE=true` skips model warm-up, remote article and image downloads, translation and publisher queries. A Redis cache miss returns `UNVERIFIED`. Uploaded images still use the configured vision server or an installed OCR model.
+- Older cached verdicts expire normally. The updated scorer reads and writes `claim:v2:` keys. Empty searches are not cached.
+- PostgreSQL stores report history and related claims. With the database unavailable, those views report an error and verification can still run. Ratings apply only to the current view. The API does not support deleting shared history.
+
 
 ### 4. Loading the Chrome Extension
 
@@ -301,7 +313,7 @@ Access the React dashboard at `http://localhost:3000`.
 ├── frontend/                 # React UI Dashboard
 │   ├── package.json          # React application dependencies and scripts
 │   ├── public/               # Static assets & HTML template
-│   └── src/                  # React components (App.js, VerdictCard, MutationChains, etc.)
+│   └── src/                  # React service status entry point and styles
 ├── extension/                # Chrome Extension (Manifest V3)
 │   ├── manifest.json         # Extension permissions, service worker & content script declarations
 │   ├── background/           # Service worker (background.js) handling context menus & API requests
@@ -323,10 +335,14 @@ Backend test cases are implemented using `pytest`.
 
 ### Executing Backend Tests
 
-Ensure test dependencies (`pytest`) are installed in your Python environment:
+From the repository root with the backend environment active, run the following checks. Build the frontend first to include the FastAPI static asset test. Tests use local fixtures for publishers, models, the database and the queue.
 
 ```bash
-pytest tests/
+python -m pip install pytest
+npm ci --prefix frontend
+npm run build --prefix frontend
+python -m pytest -q
+node --test tests/browser.test.cjs
 ```
 
 Individual test suites:

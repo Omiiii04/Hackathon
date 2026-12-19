@@ -87,6 +87,9 @@ async def collect_evidence_stage(
     The caller typically checks the Stage-1 aggregation result; if
     confidence is already decisive it skips Stage 2 entirely.
     """
+    if settings.offline_mode:
+        return await _offline_fallback(claim) if stage == 1 else []
+
     max_r = max_per_source or settings.evidence_max_articles
 
     if stage == 1:
@@ -103,21 +106,28 @@ async def collect_evidence_stage(
             _serpapi(claim, max_r),
         ]
 
+    return await _gather_sources(tasks)
+
+
+async def _gather_sources(sources) -> List[EvidenceItem]:
+    """Keep completed evidence even if another provider times out."""
+    tasks = [asyncio.create_task(source) for source in sources]
     try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*tasks, return_exceptions=True),
-            timeout=settings.gather_timeout_seconds,
-        )
-    except asyncio.TimeoutError:
-        logger.warning(f"[Collector] Stage {stage} timeout")
-        results = []
+        _, pending = await asyncio.wait(tasks, timeout=settings.gather_timeout_seconds)
+        if pending:
+            logger.warning("[Collector] %d sources timed out", len(pending))
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
 
     items: List[EvidenceItem] = []
     for r in results:
         if isinstance(r, list):
             items.extend(r)
         elif isinstance(r, Exception):
-            logger.warning(f"[Collector] Stage {stage} task error: {r}")
+            logger.warning(f"[Collector] Task error: {r}")
 
     return _dedup(items)
 
@@ -159,6 +169,7 @@ def _build_item(
     url: str,
     source: str,
     cred_override: float = None,
+    published_at=None,
 ) -> EvidenceItem:
     cred = cred_override if cred_override is not None else get_credibility_score(url, source)
     snippet = _top_sentences(_strip_html(snippet))
@@ -168,6 +179,7 @@ def _build_item(
         url=url,
         source=source,
         credibility=cred,
+        published_at=published_at,
     )
 
 
@@ -254,7 +266,7 @@ async def _factcheck(claim: str, max_results: int) -> List[EvidenceItem]:
                             f"Claim reviewed: {ci.get('text', '')[:200]}"
                         )
                         results.append(_build_item(
-                            f"{publisher}: {rating}", snippet, url, publisher, 0.93
+                            f"{publisher}: {rating}", snippet, url, publisher, 0.93, review.get("reviewDate")
                         ))
     except CircuitBreakerOpenError:
         logger.warning("[FactCheck] Circuit OPEN")
@@ -336,7 +348,8 @@ async def _newsapi(claim: str, max_results: int) -> List[EvidenceItem]:
                     snippet = article.get("description") or article.get("content") or ""
                     results.append(_build_item(
                         title, snippet, url,
-                        article.get("source", {}).get("name", "NewsAPI"),
+                        (article.get("source") or {}).get("name") or "NewsAPI",
+                        published_at=article.get("publishedAt"),
                     ))
     except CircuitBreakerOpenError:
         logger.warning("[NewsAPI] Circuit OPEN")
@@ -433,7 +446,7 @@ async def _reddit(claim: str, max_results: int) -> List[EvidenceItem]:
                     results.append(_build_item(
                         f"[Reddit r/{sub}] {title}", snippet,
                         f"https://reddit.com{pd.get('permalink', '')}",
-                        f"Reddit r/{sub}", 0.30,
+                        f"Reddit r/{sub}", 0.30, pd.get("created_utc"),
                     ))
     except CircuitBreakerOpenError:
         logger.warning("[Reddit] Circuit OPEN")
@@ -495,11 +508,11 @@ async def _offline_fallback(claim: str) -> List[EvidenceItem]:
         items = []
         for s in cached.get("sources", [])[:5]:
             items.append(EvidenceItem(
-                title=s.get("name", "Cached source"),
+                title=s.get("title") or s.get("name", "Cached source"),
                 snippet=cached.get("explanation", "Cached evidence.")[:500],
                 url=s.get("url", ""),
-                source=s.get("name", "cache"),
-                credibility=float(s.get("credibility", 0.5)),
+                source=s.get("source") or s.get("name", "cache"),
+                credibility=float(s.get("credibility_score", s.get("credibility", 0.5))),
             ))
         logger.info(f"[Offline] {len(items)} items from cache")
         return items
@@ -528,50 +541,14 @@ async def collect_all_evidence(
     )
 
     if settings.offline_mode:
-        wiki, cached = await asyncio.gather(
-            _wikipedia(claim, max_r),
-            _offline_fallback(claim),
-            return_exceptions=True,
-        )
-        all_items: List[EvidenceItem] = []
-        for r in [wiki, cached]:
-            if isinstance(r, list):
-                all_items.extend(r)
-        return _dedup(all_items)
+        return await _offline_fallback(claim)
 
-    tasks = [
-        asyncio.create_task(_wikipedia(claim, max_r),  name="wikipedia"),
-        asyncio.create_task(_factcheck(claim, max_r),  name="factcheck"),
-        asyncio.create_task(_gdelt(claim, max_r),      name="gdelt"),
-        asyncio.create_task(_newsapi(claim, max_r),    name="newsapi"),
-        asyncio.create_task(_duckduckgo(claim, max_r), name="duckduckgo"),
-        asyncio.create_task(_reddit(claim, max_r),     name="reddit"),
-        asyncio.create_task(_serpapi(claim, max_r),    name="serpapi"),
-    ]
-
-    try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*tasks, return_exceptions=True),
-            timeout=settings.gather_timeout_seconds,
-        )
-    except asyncio.TimeoutError:
-        logger.warning(f"[Collector] Gather timeout ({settings.gather_timeout_seconds}s)")
-        results = [
-            t.result() if not t.cancelled() and not t.exception() else []
-            for t in tasks
-        ]
-
-    all_items = []
-    for r in results:
-        if isinstance(r, list):
-            all_items.extend(r)
-        elif isinstance(r, Exception):
-            logger.warning(f"[Collector] Task error: {r}")
-
-    deduped = _dedup(all_items)
-    deduped.sort(key=lambda e: e.credibility, reverse=True)
-
-    logger.info(
-        f"[Collector] Total before dedup: {len(all_items)} | After dedup: {len(deduped)}"
-    )
-    return deduped
+    return await _gather_sources([
+        _wikipedia(claim, max_r),
+        _factcheck(claim, max_r),
+        _gdelt(claim, max_r),
+        _newsapi(claim, max_r),
+        _duckduckgo(claim, max_r),
+        _reddit(claim, max_r),
+        _serpapi(claim, max_r),
+    ])

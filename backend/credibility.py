@@ -10,6 +10,7 @@ Tier definitions:
   Tier 4  (<  0.35): Social media, anonymous blogs
 """
 from typing import Optional
+from urllib.parse import urlsplit
 
 # ── Static domain scores ──────────────────────────────────────────────────────
 DOMAIN_SCORES: dict = {
@@ -92,22 +93,26 @@ def get_credibility_score(url: str, source_name: str = "") -> float:
     Falls back to TLD heuristics, then source name matching.
     Default: 0.40 for unknown sources.
     """
-    url_lower = url.lower()
-    source_lower = (source_name or "").lower()
+    try:
+        host = (urlsplit(url if "://" in url else "//" + url).hostname or "").rstrip(".")
+    except ValueError:
+        return 0.40
 
-    # Domain table lookup
-    for domain, score in DOMAIN_SCORES.items():
-        if domain in url_lower:
-            return score
+    # Match the most specific registered publisher, then its parent domains.
+    domain = host
+    while domain:
+        if domain in DOMAIN_SCORES:
+            return DOMAIN_SCORES[domain]
+        domain = domain.partition(".")[2]
 
     # TLD heuristics
-    if ".gov" in url_lower:
+    if host.endswith(".gov"):
         return 0.90
-    if ".edu" in url_lower:
+    if host.endswith(".edu"):
         return 0.82
-    if ".int" in url_lower:
+    if host.endswith(".int"):
         return 0.90
-    if ".org" in url_lower:
+    if host.endswith(".org"):
         return 0.58
 
     # Source name fallback
@@ -115,7 +120,7 @@ def get_credibility_score(url: str, source_name: str = "") -> float:
         "reuters", "bbc", "ap news", "associated press", "france 24",
         "dw", "al jazeera", "npr", "pbs", "abc news",
     ]
-    if any(name in source_lower for name in HIGH_CRED_NAMES):
+    if not host and (source_name or "").strip().lower() in HIGH_CRED_NAMES:
         return 0.90
 
     return 0.40  # unknown source

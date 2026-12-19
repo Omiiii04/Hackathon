@@ -46,6 +46,8 @@ class AggregationResult:
     # ── NEW fields (previously missing → AttributeError in runtime.py) ───────
     opinionated_count: int = 0          # supporting + contradicting items
     independent_domains: int = 0        # unique root-domains in evidence
+    opinionated_domains: int = 0
+    event_date: str | None = None
     quality_score: float = 0.0          # composite 0-1 quality signal
     adversarial_risk: float = 0.0       # 0-1; high = sensational/low-cred
     temporal_penalty: float = 0.0       # 0-1; high = stale / pre-dating
@@ -110,6 +112,7 @@ def aggregate(evidence: list, claim: str = "") -> AggregationResult:
         try:
             from pipeline.temporal import annotate_temporal_alignment
             temporal_info = annotate_temporal_alignment(evidence, claim)
+            result.event_date = temporal_info["event_date"]
             result.temporal_penalty = temporal_info.get("temporal_penalty", 0.0)
         except Exception as e:
             logger.warning(f"[Aggregator] Temporal module error: {e}")
@@ -164,6 +167,10 @@ def aggregate(evidence: list, claim: str = "") -> AggregationResult:
     result.contradicting_count = len(contradicting)
     result.neutral_count = len(neutral)
     result.opinionated_count = opinionated_count
+    result.opinionated_domains = len({
+        item.root_domain for item in supporting + contradicting
+        if item.score > 0 and item.root_domain
+    })
 
     # ── Adversarial risk ──────────────────────────────────────────────────────
     if claim:
@@ -197,13 +204,18 @@ def aggregate(evidence: list, claim: str = "") -> AggregationResult:
     high_t = settings.early_exit_ratio_high
     low_t = settings.early_exit_ratio_low
     tier1_t = settings.early_exit_tier1_threshold
-
-    if (
-        ratio >= high_t
-        and tier1_count >= tier1_t
-        and result.independent_domains >= 2
+    decisive = supporting if ratio >= high_t else contradicting
+    tier1_domains = {
+        item.root_domain for item in decisive
+        if item.credibility >= 0.85 and item.score > 0 and item.root_domain
+    }
+    can_exit = (
+        len(tier1_domains) >= max(2, tier1_t)
         and agreement >= 0.6
-    ):
+        and not (result.event_date and result.temporal_penalty > 0.25)
+    )
+
+    if can_exit and ratio >= high_t:
         result.early_exit = True
         result.early_exit_reason = (
             f"ratio={ratio:.2f}>={high_t} | "
@@ -212,12 +224,7 @@ def aggregate(evidence: list, claim: str = "") -> AggregationResult:
         result.verdict_hint = "TRUE"
         logger.info(f"[Aggregator] Early exit TRUE — {result.early_exit_reason}")
 
-    elif (
-        ratio <= low_t
-        and tier1_count >= tier1_t
-        and result.independent_domains >= 2
-        and agreement >= 0.6
-    ):
+    elif can_exit and ratio <= low_t:
         result.early_exit = True
         result.early_exit_reason = (
             f"ratio={ratio:.2f}<={low_t} | "
